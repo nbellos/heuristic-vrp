@@ -1,21 +1,18 @@
 """Main entry point for Selective VRP solver"""
 import sys
 import os
-import time
 
-from Model import create_model, write_solution
+from Model import create_model, write_solution, load_solution
 from Solver import Solver
 from checker import check_feasibility
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python main.py <instance_file> [solution_file]")
-        print("Example: python main.py instance.txt solution.txt")
-        sys.exit(1)
-    
-    instance_path = sys.argv[1]
-    output_path = sys.argv[2] if len(sys.argv) > 2 else 'solution.txt'
+    import time
+    # Use absolute paths relative to project root for portability
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    instance_path = os.path.join(ROOT, 'instance.txt')
+    output_path = os.path.join(ROOT, 'solution.txt')
     
     print("Loading model...")
     model = create_model(instance_path)
@@ -95,6 +92,15 @@ def main():
     print(f"\nWriting solution to {output_path}...")
     write_solution(model, best_solution, output_path)
     print("✓ Solution written")
+    
+    # Final safety check: reload and verify round-trip feasibility
+    print("\nPerforming final round-trip validation...")
+    reloaded_sol = load_solution(model, output_path)
+    if check_feasibility(model, reloaded_sol):
+        print("✓ Round-trip validation passed")
+    else:
+        print("ERROR: Round-trip validation failed!")
+        return 1
     
     print(f"\nFinal cost: {int(best_solution.cost)}")
     return 0

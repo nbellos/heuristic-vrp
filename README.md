@@ -17,13 +17,10 @@ A solver for the Selective Vehicle Routing Problem with family constraints using
 ## Usage
 
 ```bash
-python main.py <instance_file> [solution_file]
+python main.py
 ```
 
-Example:
-```bash
-python main.py instance.txt solution.txt
-```
+The solver expects `instance.txt` in the parent directory and writes `solution.txt` to the parent directory.
 
 ## Input Format
 
