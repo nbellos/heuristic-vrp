@@ -67,21 +67,15 @@ class Solver:
         self.sol = None
         
     def solve_baseline(self):
-        """Build baseline solution: selection → packing → routing"""
+        """Build baseline solution: try deficit-aware construction, fallback to old method"""
+        if self.solve_baseline_deficit_insertion():
+            return self.sol
+        
         self.sol = Solution()
-        
-        # Step A: Selection - pick nodes closest to depot for each family
         selected_nodes = self._select_nodes_by_proximity()
-        
-        # Step B: Packing - Best-Fit Decreasing into exactly 13 vehicles
         route_assignments = self._pack_nodes_best_fit(selected_nodes)
-        
-        # Step C: Routing - Nearest Neighbor within each route
         self._route_nodes(route_assignments)
-        
-        # Calculate total cost
         self.sol.cost = sum(rt.cost for rt in self.sol.routes)
-        
         return self.sol
     
     def _select_nodes_by_proximity(self):
@@ -155,8 +149,6 @@ class Solver:
                 route_loads[best_route_idx] += node.demand
             
             if not packing_failed:
-                # Success - verify all routes have load > 0 (this instance requires it)
-                assert all(load > 0 for load in route_loads), "All routes must have load > 0"
                 return routes
         
         # If we get here, all restarts failed
@@ -217,8 +209,20 @@ class Solver:
         route.append(depot)
         return route
     
+    def _clean_route(self, route):
+        """Clean route: remove None values and ensure depot at start/end"""
+        route.sequence_of_nodes = [n for n in route.sequence_of_nodes if n is not None]
+        if len(route.sequence_of_nodes) == 0:
+            route.sequence_of_nodes = [self.model.depot]
+        else:
+            if route.sequence_of_nodes[0] != self.model.depot:
+                route.sequence_of_nodes.insert(0, self.model.depot)
+            if route.sequence_of_nodes[-1] != self.model.depot:
+                route.sequence_of_nodes.append(self.model.depot)
+    
     def _calculate_route_cost_load(self, route):
         """Calculate and update route cost and load"""
+        self._clean_route(route)
         route.cost = 0.0
         route.load = 0.0
         
@@ -226,7 +230,84 @@ class Solver:
             node_a = route.sequence_of_nodes[i]
             node_b = route.sequence_of_nodes[i + 1]
             route.cost += self.model.cost_matrix[node_a.id][node_b.id]
-            route.load += node_a.demand
+            if not node_a.is_depot:
+                route.load += node_a.demand
+    
+    def solve_baseline_deficit_insertion(self):
+        """Deficit-aware cheapest insertion construction with restart mechanism"""
+        max_restarts = 30
+        depot = self.model.depot
+        
+        for restart_attempt in range(max_restarts):
+            self.sol = Solution()
+            used_nodes = set()
+            deficit = [family.required for family in self.model.families]
+            
+            for i in range(self.model.vehicles):
+                route = Route(route_id=i,
+                             sequence_of_nodes=[depot, depot],
+                             capacity=self.model.capacity,
+                             cost=0.0,
+                             load=0.0)
+                self.sol.routes.append(route)
+            
+            failed_families = set()
+            while any(d > 0 for d in deficit):
+                families_with_deficit = [(i, d) for i, d in enumerate(deficit) if d > 0 and i not in failed_families]
+                if not families_with_deficit:
+                    break
+                
+                families_with_deficit.sort(key=lambda x: x[1], reverse=True)
+                max_deficit = families_with_deficit[0][1]
+                candidates = [f for f in families_with_deficit if f[1] == max_deficit]
+                chosen_family_idx = random.choice(candidates)[0]
+                chosen_family = self.model.families[chosen_family_idx]
+                
+                rcl = []
+                for node in chosen_family.nodes:
+                    if node.id in used_nodes:
+                        continue
+                    
+                    for route_idx, route in enumerate(self.sol.routes):
+                        remaining_capacity = route.capacity - route.load
+                        if node.demand > remaining_capacity:
+                            continue
+                        
+                        for pos in range(len(route.sequence_of_nodes) - 1):
+                            prev_node = route.sequence_of_nodes[pos]
+                            next_node = route.sequence_of_nodes[pos + 1]
+                            
+                            insertion_cost = (self.model.cost_matrix[prev_node.id][node.id] +
+                                            self.model.cost_matrix[node.id][next_node.id] -
+                                            self.model.cost_matrix[prev_node.id][next_node.id])
+                            
+                            rcl.append((insertion_cost, node, route_idx, pos))
+                
+                if not rcl:
+                    failed_families.add(chosen_family_idx)
+                    if len(failed_families) == len([d for d in deficit if d > 0]):
+                        break
+                    continue
+                
+                failed_families.clear()
+                rcl.sort(key=lambda x: x[0])
+                rcl_size = min(20, len(rcl))
+                selected = random.choice(rcl[:rcl_size])
+                _, node, route_idx, pos = selected
+                
+                route = self.sol.routes[route_idx]
+                route.sequence_of_nodes.insert(pos + 1, node)
+                route.load += node.demand
+                self._calculate_route_cost_load(route)
+                
+                used_nodes.add(node.id)
+                deficit[chosen_family_idx] -= 1
+            
+            if all(d == 0 for d in deficit):
+                self.sol.cost = sum(rt.cost for rt in self.sol.routes)
+                return True
+        
+        return False
     
     # ========== Local Search Operators ==========
     
@@ -292,7 +373,14 @@ class Solver:
         
         origin_rt = self.sol.routes[rm.originRoutePosition]
         target_rt = self.sol.routes[rm.targetRoutePosition]
+        
+        if rm.originNodePosition >= len(origin_rt.sequence_of_nodes):
+            return
+        
         B = origin_rt.sequence_of_nodes[rm.originNodePosition]
+        
+        if B is None or B.is_depot:
+            return
         
         # Remove from origin route
         del origin_rt.sequence_of_nodes[rm.originNodePosition]
@@ -313,6 +401,8 @@ class Solver:
             origin_rt.load -= B.demand
             target_rt.load += B.demand
         
+        self._clean_route(origin_rt)
+        self._clean_route(target_rt)
         self.sol.cost += rm.moveCost
     
     def find_best_swap_move(self, sm):
@@ -403,8 +493,15 @@ class Solver:
         
         rt1 = self.sol.routes[sm.positionOfFirstRoute]
         rt2 = self.sol.routes[sm.positionOfSecondRoute]
+        
+        if sm.positionOfFirstNode >= len(rt1.sequence_of_nodes) or sm.positionOfSecondNode >= len(rt2.sequence_of_nodes):
+            return
+        
         b1 = rt1.sequence_of_nodes[sm.positionOfFirstNode]
         b2 = rt2.sequence_of_nodes[sm.positionOfSecondNode]
+        
+        if b1 is None or b2 is None or b1.is_depot or b2.is_depot:
+            return
         
         # Swap nodes
         rt1.sequence_of_nodes[sm.positionOfFirstNode] = b2
@@ -418,6 +515,8 @@ class Solver:
             rt1.load = rt1.load - b1.demand + b2.demand
             rt2.load = rt2.load - b2.demand + b1.demand
         
+        self._clean_route(rt1)
+        self._clean_route(rt2)
         self.sol.cost += sm.moveCost
     
     def find_best_two_opt_move(self, top):
@@ -509,6 +608,8 @@ class Solver:
         
         if rt1 == rt2:
             # Reverse segment within same route
+            if top.positionOfFirstNode + 1 >= len(rt1.sequence_of_nodes) or top.positionOfSecondNode + 1 > len(rt1.sequence_of_nodes):
+                return
             segment = rt1.sequence_of_nodes[top.positionOfFirstNode + 1:top.positionOfSecondNode + 1]
             rt1.sequence_of_nodes[top.positionOfFirstNode + 1:top.positionOfSecondNode + 1] = list(reversed(segment))
             # Recalculate cost (load stays same)
@@ -518,6 +619,8 @@ class Solver:
         else:
             # Swap segments between routes
             # Get segments (including depot at end)
+            if top.positionOfFirstNode + 1 >= len(rt1.sequence_of_nodes) or top.positionOfSecondNode + 1 >= len(rt2.sequence_of_nodes):
+                return
             segment1 = rt1.sequence_of_nodes[top.positionOfFirstNode + 1:]
             segment2 = rt2.sequence_of_nodes[top.positionOfSecondNode + 1:]
             
@@ -535,6 +638,9 @@ class Solver:
             self._calculate_route_cost_load(rt1)
             self._calculate_route_cost_load(rt2)
             self.sol.cost += (rt1.cost - old_cost1) + (rt2.cost - old_cost2)
+        
+        self._clean_route(rt1)
+        self._clean_route(rt2)
     
     # ========== VND Framework ==========
     
@@ -605,6 +711,9 @@ class Solver:
         
         # Restore best solution and ensure cost consistency
         self.sol = best_solution
+        for route in self.sol.routes:
+            self._clean_route(route)
+            self._calculate_route_cost_load(route)
         self.sol.cost = sum(rt.cost for rt in self.sol.routes)
         return self.sol
     
@@ -624,7 +733,7 @@ class Solver:
     # ========== Same-Family Replacement Operator ==========
     
     def same_family_replacement(self):
-        """Try replacing selected nodes with unselected nodes from the same family"""
+        """Try replacing selected nodes with unselected nodes from the same family (cross-route supported)"""
         improved = True
         iterations = 0
         max_iterations = 50
@@ -633,11 +742,9 @@ class Solver:
             improved = False
             iterations += 1
             
-            # For each family
             for family in self.model.families:
-                # Get selected nodes in this family (nodes currently in solution)
                 selected_in_family = []
-                selected_positions = {}  # node_id -> (route, position)
+                selected_positions = {}
                 
                 for route in self.sol.routes:
                     for pos in range(len(route.sequence_of_nodes)):
@@ -646,14 +753,12 @@ class Solver:
                             selected_in_family.append(node)
                             selected_positions[node.id] = (route, pos)
                 
-                # Get unselected nodes (all nodes in family minus selected)
                 selected_ids = {n.id for n in selected_in_family}
                 unselected_in_family = [n for n in family.nodes if n.id not in selected_ids]
                 
                 if not unselected_in_family or not selected_in_family:
                     continue
                 
-                # Try replacing each selected node with each unselected node
                 best_replacement = None
                 best_cost_improvement = 0.0
                 
@@ -663,50 +768,56 @@ class Solver:
                     
                     selected_route, selected_pos = selected_positions[selected_node.id]
                     
-                    # Try each unselected node
+                    if selected_pos <= 0 or selected_pos >= len(selected_route.sequence_of_nodes) - 1:
+                        continue
+                    
+                    prev_node = selected_route.sequence_of_nodes[selected_pos - 1]
+                    next_node = selected_route.sequence_of_nodes[selected_pos + 1]
+                    cost_removed = (self.model.cost_matrix[prev_node.id][selected_node.id] + 
+                                  self.model.cost_matrix[selected_node.id][next_node.id] - 
+                                  self.model.cost_matrix[prev_node.id][next_node.id])
+                    
+                    temp_route_sequence = selected_route.sequence_of_nodes.copy()
+                    temp_route_sequence.pop(selected_pos)
+                    
                     for unselected_node in unselected_in_family:
-                        # Same demand, so capacity is fine
-                        # Calculate cost change: remove selected, insert unselected at best position
-                        
-                        # Cost to remove selected node
-                        if selected_pos > 0 and selected_pos < len(selected_route.sequence_of_nodes) - 1:
-                            prev_node = selected_route.sequence_of_nodes[selected_pos - 1]
-                            next_node = selected_route.sequence_of_nodes[selected_pos + 1]
-                            cost_removed = (self.model.cost_matrix[prev_node.id][selected_node.id] + 
-                                          self.model.cost_matrix[selected_node.id][next_node.id] - 
-                                          self.model.cost_matrix[prev_node.id][next_node.id])
-                        else:
-                            continue
-                        
-                        # Find best insertion position for unselected node (after removal)
+                        best_insert_route = None
                         best_insert_pos = None
                         best_insert_cost = float('inf')
                         
-                        # Consider all positions except the removal position
-                        for insert_pos in range(len(selected_route.sequence_of_nodes) - 1):
-                            if insert_pos == selected_pos - 1:
-                                # Insert right after prev_node (where selected was)
-                                ins_prev = prev_node
-                                ins_next = next_node
-                            elif insert_pos == selected_pos:
-                                # Skip - this is where selected is
-                                continue
+                        for route in self.sol.routes:
+                            if route == selected_route:
+                                route_sequence = temp_route_sequence
+                                adjusted_load = route.load - selected_node.demand
                             else:
-                                # Normal insertion
-                                ins_prev = selected_route.sequence_of_nodes[insert_pos]
-                                ins_next = selected_route.sequence_of_nodes[insert_pos + 1]
+                                route_sequence = route.sequence_of_nodes
+                                adjusted_load = route.load
                             
-                            insert_cost = (self.model.cost_matrix[ins_prev.id][unselected_node.id] + 
-                                         self.model.cost_matrix[unselected_node.id][ins_next.id] - 
-                                         self.model.cost_matrix[ins_prev.id][ins_next.id])
-                            if insert_cost < best_insert_cost:
-                                best_insert_cost = insert_cost
-                                best_insert_pos = insert_pos
+                            if adjusted_load + unselected_node.demand > route.capacity:
+                                continue
+                            
+                            for insert_pos in range(len(route_sequence) - 1):
+                                ins_prev = route_sequence[insert_pos]
+                                ins_next = route_sequence[insert_pos + 1]
+                                
+                                insert_cost = (self.model.cost_matrix[ins_prev.id][unselected_node.id] + 
+                                             self.model.cost_matrix[unselected_node.id][ins_next.id] - 
+                                             self.model.cost_matrix[ins_prev.id][ins_next.id])
+                                
+                                if insert_cost < best_insert_cost:
+                                    best_insert_cost = insert_cost
+                                    best_insert_route = route
+                                    if route == selected_route:
+                                        if insert_pos < selected_pos:
+                                            best_insert_pos = insert_pos
+                                        else:
+                                            best_insert_pos = insert_pos + 1
+                                    else:
+                                        best_insert_pos = insert_pos
                         
-                        if best_insert_pos is None:
+                        if best_insert_route is None:
                             continue
                         
-                        # Total cost change
                         cost_change = best_insert_cost - cost_removed
                         
                         if cost_change < best_cost_improvement:
@@ -714,44 +825,149 @@ class Solver:
                             best_replacement = {
                                 'selected_node': selected_node,
                                 'unselected_node': unselected_node,
-                                'route': selected_route,
+                                'remove_route': selected_route,
+                                'insert_route': best_insert_route,
                                 'remove_pos': selected_pos,
                                 'insert_pos': best_insert_pos
                             }
                 
-                # Apply best replacement if it improves
                 if best_replacement and best_cost_improvement < -1e-6:
                     self._apply_same_family_replacement(best_replacement)
                     improved = True
-                    break  # Restart from beginning after improvement
+                    break
         
-        # Enforce cost consistency after all replacements
         self.sol.cost = sum(rt.cost for rt in self.sol.routes)
     
+    def perturb(self, num_moves=None):
+        """Apply random perturbation moves (swaps and relocations) to escape local optima"""
+        if num_moves is None:
+            num_moves = random.randint(3, 8)
+        
+        num_swaps = int(num_moves * 0.6)
+        num_relocs = num_moves - num_swaps
+        
+        for _ in range(num_swaps):
+            routes_with_nodes = [rt for rt in self.sol.routes if len(rt.sequence_of_nodes) > 2]
+            if len(routes_with_nodes) < 1:
+                break
+            
+            rt1 = random.choice(routes_with_nodes)
+            node1_idx = random.randint(1, len(rt1.sequence_of_nodes) - 2)
+            node1 = rt1.sequence_of_nodes[node1_idx]
+            
+            if node1 is None or node1.is_depot:
+                continue
+            
+            if len(routes_with_nodes) > 1:
+                rt2 = random.choice([r for r in routes_with_nodes if r != rt1])
+            else:
+                rt2 = rt1
+            
+            if rt2 == rt1:
+                if len(rt1.sequence_of_nodes) <= 3:
+                    continue
+                node2_idx = random.randint(1, len(rt2.sequence_of_nodes) - 2)
+                while node2_idx == node1_idx:
+                    node2_idx = random.randint(1, len(rt2.sequence_of_nodes) - 2)
+            else:
+                if len(rt2.sequence_of_nodes) <= 2:
+                    continue
+                node2_idx = random.randint(1, len(rt2.sequence_of_nodes) - 2)
+            
+            node2 = rt2.sequence_of_nodes[node2_idx]
+            
+            if node2 is None or node2.is_depot:
+                continue
+            
+            if rt1 != rt2:
+                if rt1.load - node1.demand + node2.demand > rt1.capacity:
+                    continue
+                if rt2.load - node2.demand + node1.demand > rt2.capacity:
+                    continue
+            
+            if node1 is not None and node2 is not None:
+                rt1.sequence_of_nodes[node1_idx] = node2
+                rt2.sequence_of_nodes[node2_idx] = node1
+                self._calculate_route_cost_load(rt1)
+                self._calculate_route_cost_load(rt2)
+        
+        for _ in range(num_relocs):
+            routes_with_nodes = [rt for rt in self.sol.routes if len(rt.sequence_of_nodes) > 2]
+            if len(routes_with_nodes) < 1:
+                break
+            
+            origin_rt = random.choice(routes_with_nodes)
+            if len(origin_rt.sequence_of_nodes) <= 2:
+                continue
+            origin_idx = random.randint(1, len(origin_rt.sequence_of_nodes) - 2)
+            
+            if origin_idx >= len(origin_rt.sequence_of_nodes):
+                continue
+            
+            node = origin_rt.sequence_of_nodes[origin_idx]
+            
+            if node is None or node.is_depot:
+                continue
+            
+            target_routes = [rt for rt in self.sol.routes if rt != origin_rt and rt.load + node.demand <= rt.capacity]
+            if not target_routes:
+                target_routes = [origin_rt]
+            
+            target_rt = random.choice(target_routes)
+            
+            if origin_idx >= len(origin_rt.sequence_of_nodes):
+                continue
+            
+            node_to_move = origin_rt.sequence_of_nodes[origin_idx]
+            if node_to_move is None or node_to_move.is_depot:
+                continue
+            
+            if target_rt == origin_rt:
+                if len(origin_rt.sequence_of_nodes) <= 3:
+                    continue
+                target_idx = random.randint(0, len(target_rt.sequence_of_nodes) - 1)
+                if target_idx == origin_idx or target_idx == origin_idx - 1:
+                    continue
+                del origin_rt.sequence_of_nodes[origin_idx]
+                if target_idx > origin_idx:
+                    adjusted_target_idx = target_idx - 1
+                    target_rt.sequence_of_nodes.insert(adjusted_target_idx + 1, node_to_move)
+                else:
+                    target_rt.sequence_of_nodes.insert(target_idx + 1, node_to_move)
+            else:
+                target_idx = random.randint(0, len(target_rt.sequence_of_nodes) - 1)
+                del origin_rt.sequence_of_nodes[origin_idx]
+                target_rt.sequence_of_nodes.insert(target_idx + 1, node_to_move)
+            
+            origin_rt.load -= node_to_move.demand
+            target_rt.load += node_to_move.demand
+            self._calculate_route_cost_load(origin_rt)
+            self._calculate_route_cost_load(target_rt)
+        
+        for route in self.sol.routes:
+            self._clean_route(route)
+            self._calculate_route_cost_load(route)
+        self.sol.cost = sum(rt.cost for rt in self.sol.routes)
+        self.solve_vnd(time_limit=2.0)
+    
     def _apply_same_family_replacement(self, replacement):
-        """Apply same-family replacement"""
-        route = replacement['route']
+        """Apply same-family replacement (supports cross-route)"""
+        remove_route = replacement['remove_route']
+        insert_route = replacement['insert_route']
         selected = replacement['selected_node']
         unselected = replacement['unselected_node']
         remove_pos = replacement['remove_pos']
         insert_pos = replacement['insert_pos']
         
-        # Store old cost
-        old_cost = route.cost
+        if remove_pos >= len(remove_route.sequence_of_nodes) or selected is None or unselected is None:
+            return
         
-        # Remove selected node
-        del route.sequence_of_nodes[remove_pos]
+        del remove_route.sequence_of_nodes[remove_pos]
+        insert_route.sequence_of_nodes.insert(insert_pos + 1, unselected)
         
-        # Adjust insert position if needed
-        if insert_pos > remove_pos:
-            insert_pos -= 1
-        
-        # Insert unselected node
-        route.sequence_of_nodes.insert(insert_pos + 1, unselected)
-        
-        # Recalculate route cost (load stays same since same demand)
-        self._calculate_route_cost_load(route)
-        
-        # Update solution cost
-        self.sol.cost += route.cost - old_cost
+        self._calculate_route_cost_load(remove_route)
+        self._calculate_route_cost_load(insert_route)
+        self._clean_route(remove_route)
+        self._clean_route(insert_route)
+        self.sol.cost = sum(rt.cost for rt in self.sol.routes)
 

@@ -51,7 +51,7 @@ class Model:
 
 def find_node_by_id(model, node_id):
     """Find node by ID - optimized with dict lookup"""
-    # Build id2node dict if not exists
+
     if not hasattr(model, '_id2node'):
         model._id2node = {n.id: n for n in model.nodes}
     return model._id2node.get(node_id, None)
@@ -71,7 +71,7 @@ def create_model(file_path):
     model = Model()
     try:
         with open(file_path, 'r') as sr:
-            # 1st line
+            
             line = sr.readline()
             parts = line.split()
             model.num_nodes = int(parts[0])
@@ -80,22 +80,22 @@ def create_model(file_path):
             model.capacity = int(parts[3])
             model.vehicles = int(parts[4])
 
-            # 2nd line
+            
             line = sr.readline()
             parts = [p for p in line.split() if p]
             model.fam_members = [int(part) for part in parts]
 
-            # 3rd line
+            
             line = sr.readline()
             parts = [p for p in line.split() if p]
             model.fam_req = [int(part) for part in parts]
 
-            # 4th line
+            
             line = sr.readline()
             parts = [p for p in line.split() if p]
             model.fam_demand = [int(part) for part in parts]
 
-            # 5th line onwards (cost matrix)
+            
             cost_matrix = []
             for line in sr:
                 if not line.strip():
